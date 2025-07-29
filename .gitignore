@@ -1,0 +1,28 @@
+# Build outputs
+build/
+cmake-build-*/
+arm/build/
+*.o
+*.elf
+*.bin
+*.map
+
+# Profiler artifacts
+reports/*.ncu-rep
+reports/*.nsys-rep
+reports/*.sqlite
+reports/*.qdrep
+reports/results.csv
+reports/results.md
+reports/roofline.png
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+compile_commands.json
