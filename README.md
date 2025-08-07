@@ -21,29 +21,82 @@ datapath buy?* — into measurements. See [`docs/codesign.md`](docs/codesign.md)
 
 ## Architecture
 
+```mermaid
+flowchart TB
+    subgraph host["host harness (host/, C++17)"]
+        main["main.cpp<br/>sweeps seq, dim, heads, kernels"]
+        ref["reference.cpp<br/>reference_fp32 golden output<br/>reference_q15 fixed-point model"]
+        perf["perf_counters.cpp<br/>perf_event_open, LLC misses"]
+        rep["report.cpp<br/>CSV + Markdown, one schema for all targets"]
+        mcuc["mcu_client.cpp<br/>McuClient over Serial"]
+        proto["protocol.cpp<br/>COBS + CRC-16/CCITT framing"]
+        serial["serial.cpp<br/>termios, 8N1, 921600 baud"]
+        stub["cuda_stub.cpp<br/>linked when no CUDA toolkit is present"]
+    end
+
+    subgraph gpu["GPU backend (gpu/, nvcc)"]
+        launch["launch.cu<br/>run_attention dispatch, CUDA event timing"]
+        knaive["attention_naive.cu<br/>3 pass, S x S scores in DRAM"]
+        kfused["attention_fused.cu<br/>one block per row, scores in shared memory"]
+        kflash["attention_flash.cu<br/>tiled, online softmax"]
+        devinfo["device_info.cu"]
+    end
+
+    subgraph mcu["STM32F407 (arm/, bare metal)"]
+        fw["main.c command loop"]
+        q15["attention_q15.c<br/>Q15 fixed point"]
+        dwt["DWT cycle counter"]
+        diag["diag.c<br/>ADC die temperature and VDDA"]
+    end
+
+    subgraph tools["Analysis"]
+        nsight["scripts/run_nsight.sh<br/>Nsight Compute / nsys"]
+        perfsh["scripts/run_perf.sh"]
+        roof["scripts/roofline.py"]
+        codes["scripts/codesign.py"]
+    end
+
+    main --> ref
+    main --> perf
+    main --> rep
+    main -->|"run_attention(kernel, cfg)"| launch
+    launch --> knaive
+    launch --> kfused
+    launch --> kflash
+    launch --> devinfo
+    main -.->|"no CUDA toolkit"| stub
+    main -->|"one head, fp32 Q/K/V"| mcuc --> proto --> serial
+    serial <-->|"UART frames"| fw
+    fw --> q15
+    fw --> dwt
+    fw --> diag
+    ref -->|"max abs error per target"| rep
+    rep --> roof
+    rep --> codes
+    nsight --> launch
+    perfsh --> main
 ```
-                         ┌─────────────────────────────────────────┐
-                         │  host harness  (host/, C++17)            │
-                         │                                          │
-   AttnConfig sweep ───► │  ┌────────────┐   reference_fp32 (gold)  │
-   (seq/dim/heads)       │  │  main.cpp  │   reference_q15  (model) │
-                         │  └─────┬──────┘   perf_event LLC counters│
-                         │        │                                 │
-       ┌─────────────────┼────────┼─────────────────┬───────────────┤
-       │ run_attention() │        │ McuClient (UART)│ Report (CSV+MD)│
-       ▼                 │        ▼                 ▼               │
-┌──────────────┐         │  ┌───────────┐    COBS+CRC16 frames      │
-│ kbench_cuda  │◄────────┘  │ Serial    │───────────────────────┐  │
-│ (gpu/, nvcc) │            │ termios   │                        │  │
-│  naive .cu   │            └───────────┘                        │  │
-│  fused .cu   │                                                 ▼  │
-│  flash .cu   │                                        ┌──────────────────┐
-│  launch .cu  │   CUDA events                          │ STM32F407 (arm/) │
-└──────────────┘                                        │  q15_attention   │
-                                                        │  DWT cyclecount  │
-   Nsight Compute / nsys  ◄── scripts/run_nsight.sh     │  ADC temp/VDDA   │
-   roofline + codesign    ◄── scripts/{roofline,codesign}.py └──────────────┘
+
+One MCU measurement, end to end &#8212; the DWT window deliberately excludes the link:
+
+```mermaid
+sequenceDiagram
+    participant H as Host harness
+    participant P as protocol.cpp
+    participant M as STM32F407
+    participant A as q15_attention
+
+    H->>P: RUN_ATTN request, seq, dim, causal, Q K V as fp32
+    P->>M: CRC-16 appended, COBS encoded, 0x00 delimited
+    M->>M: decode, verify CRC, convert to Q15
+    M->>A: start DWT cycle counter
+    A-->>M: O in Q15, stop counter
+    M->>M: sample die temperature and VDDA
+    M-->>P: response: status, cycles, O, temp_milli_c, vdda_milli_v
+    P-->>H: decoded payload
+    H->>H: diff against reference_fp32, cycles / mcu_clock = compute latency
 ```
+
 
 The GPU and MCU paths are **independently optional**. With no CUDA toolkit the
 build links a stub and skips GPU rows; with no `--serial` port the MCU
